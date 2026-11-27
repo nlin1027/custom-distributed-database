@@ -4,7 +4,7 @@
 //
 //	client calls Get / Put / Delete
 //	  1. submit: encode the request as an Op
-//	  2. submit: node.Start(op) appends it to the log and returns its index
+//	  2. submit: log.Start(op) appends it to the log and returns its index
 //	  3. submit: wait until that index has been applied
 //	applyLoop, reading committed entries from applyCh:
 //	  4. apply the Op to the map (the only code that ever touches the map)
@@ -65,7 +65,7 @@ type result struct {
 
 // Server is a single-node key-value server.
 type Server struct {
-	node  *consensus.SingleNode
+	log   *consensus.Log    // decides the order of every request
 	store *storage.MemStore // touched only by applyLoop
 
 	mu          sync.Mutex
@@ -80,7 +80,7 @@ type Server struct {
 func New() *Server {
 	applyCh := make(chan consensus.ApplyMsg)
 	s := &Server{
-		node:    consensus.NewSingleNode(applyCh),
+		log:     consensus.NewLog(applyCh),
 		store:   storage.NewMemStore(),
 		waiting: make(map[int]chan result),
 		done:    make(chan struct{}),
@@ -121,7 +121,7 @@ func (s *Server) Stop() {
 	s.mu.Unlock()
 
 	if !alreadyStopped {
-		s.node.Stop() // the node closes applyCh, which ends applyLoop
+		s.log.Stop() // the log closes applyCh, which ends applyLoop
 	}
 	<-s.done
 }
@@ -141,7 +141,7 @@ func (s *Server) submit(ctx context.Context, op Op) (result, error) {
 		s.mu.Unlock()
 		return result{}, ErrStopped
 	}
-	index, isLeader := s.node.Start(cmd)
+	index, isLeader := s.log.Start(cmd)
 	if !isLeader {
 		s.mu.Unlock()
 		return result{}, ErrNotLeader
@@ -192,7 +192,7 @@ func (s *Server) applyLoop(applyCh <-chan consensus.ApplyMsg) {
 		s.mu.Unlock()
 	}
 
-	// applyCh was closed: the node has stopped. Fail anyone still waiting.
+	// applyCh was closed: the log has stopped. Fail anyone still waiting.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for index, ch := range s.waiting {

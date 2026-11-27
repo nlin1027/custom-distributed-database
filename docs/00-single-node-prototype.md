@@ -15,9 +15,13 @@ barely change.
 
 | Piece | File | Job | Owns |
 |-------|------|-----|------|
-| **Log** | [consensus/singlenode.go](../internal/consensus/singlenode.go) | Gives each command a position (index) and hands out committed commands in order | `log[]`, `commitIndex`, `lastApplied` |
+| **Log** | [consensus/log.go](../internal/consensus/log.go) | Gives each command a position (index) and hands out committed commands in order | `entries[]`, `commitIndex`, `lastApplied` |
 | **Apply loop** | [kvserver/server.go](../internal/kvserver/server.go) `applyLoop` | Reads committed entries one at a time and applies each to the map | `lastApplied`, the waiters |
 | **Map** | [storage/memstore.go](../internal/storage/memstore.go) | Holds the current value of every key | `map[string]string` |
+
+A **node** is one machine (one `kvnode` process) running all three pieces. Once there is
+replication, every node has its own log, apply loop, and map, and only the logs talk to each
+other.
 
 The service layer (`kvserver`) ties them together: `Get`/`Put`/`Delete` call `submit`, which
 puts an `Op` into the log and waits for the apply loop to report back.
@@ -30,7 +34,7 @@ puts an `Op` into the log and waits for the apply loop to report back.
 sequenceDiagram
     participant C as Client (HTTP)
     participant S as kvserver.submit
-    participant L as consensus.SingleNode
+    participant L as consensus.Log
     participant A as applier goroutine
     participant AL as kvserver.applyLoop
     participant M as MemStore (map)
@@ -63,7 +67,7 @@ Two goroutines run all the time, besides the ones handling requests:
    it ever sees index `n` right after anything other than `n-1`.
 3. **`apply` is deterministic.** Same map plus same `Op` gives the same result. No clocks, no
    random numbers, no iterating over a Go map (its order is randomized).
-4. **`lastApplied <= commitIndex <= last log index`**, inside `SingleNode`.
+4. **`lastApplied <= commitIndex <= last log index`**, inside `consensus.Log`.
 
 Invariants 1 to 3 together mean: *the map is a pure function of the log.* Two machines with
 the same log end up with the same map. Raft's whole job is to give every machine the same log.
@@ -76,7 +80,7 @@ replicates bytes. This also means writing the log to disk, or sending it over th
 needs no changes to `consensus`.
 
 **`Start` returns `(index, isLeader)` even though a single node is always leader.**
-That is Raft's signature. When Raft replaces `SingleNode`, a follower returns
+That is Raft's signature. When Raft replaces `consensus.Log`, a follower returns
 `isLeader = false` and `kvserver` already turns that into `ErrNotLeader`.
 
 **A separate applier goroutine instead of sending on `applyCh` inside `Start`.**
@@ -127,7 +131,7 @@ The map itself does not need its own separate WAL.
 
 ## What changes when Raft arrives
 
-| Today (`SingleNode`) | With Raft |
+| Today (`consensus.Log`, one node) | With Raft |
 |----------------------|-----------|
 | `Start` commits immediately | `Start` appends locally, then sends `AppendEntries` to followers; commits once a majority has it |
 | Always leader | Leader election with terms and randomized timeouts; followers return `isLeader = false` |

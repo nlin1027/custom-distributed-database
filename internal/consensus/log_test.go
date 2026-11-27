@@ -10,13 +10,13 @@ import (
 // Entries come out of applyCh in the order they went in, numbered 1, 2, 3, ...
 func TestEntriesAreAppliedInOrder(t *testing.T) {
 	applyCh := make(chan ApplyMsg)
-	n := NewSingleNode(applyCh)
-	defer n.Stop()
+	l := NewLog(applyCh)
+	defer l.Stop()
 
 	const count = 100
 	go func() {
 		for i := 1; i <= count; i++ {
-			n.Start([]byte(fmt.Sprint(i)))
+			l.Start([]byte(fmt.Sprint(i)))
 		}
 	}()
 
@@ -35,8 +35,8 @@ func TestEntriesAreAppliedInOrder(t *testing.T) {
 // command applied at an index is the one whose Start returned that index.
 func TestConcurrentStarts(t *testing.T) {
 	applyCh := make(chan ApplyMsg)
-	n := NewSingleNode(applyCh)
-	defer n.Stop()
+	l := NewLog(applyCh)
+	defer l.Stop()
 
 	const count = 200
 	var mu sync.Mutex
@@ -48,9 +48,9 @@ func TestConcurrentStarts(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			cmd := fmt.Sprintf("cmd-%d", i)
-			index, isLeader := n.Start([]byte(cmd))
+			index, isLeader := l.Start([]byte(cmd))
 			if !isLeader {
-				t.Errorf("single node should always be leader")
+				t.Errorf("a one-node log should always be leader")
 			}
 			mu.Lock()
 			if prev, dup := commandAt[index]; dup {
@@ -84,8 +84,8 @@ func TestConcurrentStarts(t *testing.T) {
 
 func TestStopClosesApplyCh(t *testing.T) {
 	applyCh := make(chan ApplyMsg)
-	n := NewSingleNode(applyCh)
-	n.Stop()
+	l := NewLog(applyCh)
+	l.Stop()
 
 	select {
 	case _, open := <-applyCh:
@@ -96,7 +96,7 @@ func TestStopClosesApplyCh(t *testing.T) {
 		t.Fatal("applyCh was not closed after Stop")
 	}
 
-	if _, isLeader := n.Start([]byte("x")); isLeader {
-		t.Fatal("a stopped node must not accept commands")
+	if _, isLeader := l.Start([]byte("x")); isLeader {
+		t.Fatal("a stopped log must not accept commands")
 	}
 }
