@@ -1,6 +1,7 @@
 package kvserver
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -9,16 +10,24 @@ import (
 // maxValueBytes caps the size of a value sent with PUT.
 const maxValueBytes = 1 << 20 // 1 MiB
 
-// NewHandler exposes s over HTTP:
+// NewHandler exposes s to clients over HTTP:
 //
 //	GET    /kv/{key}   200 with the value as the body, or 404 if missing
 //	PUT    /kv/{key}   204; the request body is the value
 //	DELETE /kv/{key}   204
+//	GET    /status     this node's Raft state as JSON (for debugging)
 //
-// HTTP is a stand-in for now. Once there are several nodes, the client API
-// will move to RPC (gRPC) and learn to redirect clients to the leader.
+// Only the leader serves /kv; a follower answers 503 "not the leader".
+// Stage 4 adds a leader hint to that answer and a client that follows it.
 func NewHandler(s *Server) http.Handler {
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		enc.Encode(s.Status())
+	})
 
 	mux.HandleFunc("GET /kv/{key}", func(w http.ResponseWriter, r *http.Request) {
 		value, found, err := s.Get(r.Context(), r.PathValue("key"))

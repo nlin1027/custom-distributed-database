@@ -39,6 +39,16 @@ func (s *MemStore) Delete(key string) {
 	delete(s.data, key)
 }
 
+// Items returns a copy of every key and value. Tests use it to compare nodes;
+// snapshots (a later stage) will need the same thing.
+func (s *MemStore) Items() map[string]string {
+	items := make(map[string]string, len(s.data))
+	for k, v := range s.data {
+		items[k] = v
+	}
+	return items
+}
+
 // Len returns the number of keys stored.
 func (s *MemStore) Len() int {
 	return len(s.data)

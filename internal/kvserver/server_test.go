@@ -13,9 +13,13 @@ import (
 	"time"
 )
 
+// newTestServer starts a single-node server (it is its own majority).
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
-	s := New()
+	s, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(s.Stop)
 	return s
 }
@@ -117,7 +121,7 @@ func TestConcurrentClients(t *testing.T) {
 }
 
 func TestStoppedServerRejectsRequests(t *testing.T) {
-	s := New()
+	s := newTestServer(t)
 	s.Stop()
 	s.Stop() // stopping twice is fine
 

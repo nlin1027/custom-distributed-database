@@ -1,4 +1,8 @@
-# Milestone 0: single-node prototype
+# Stage 1: single node
+
+> This describes stage 1 as it was built. In stage 2, `consensus.Log` grew into `raft.Raft`
+> ([raft/raft.go](../internal/raft/raft.go)). `Start`, `applyCh`, the applier, `commitIndex`
+> and `lastApplied` all work the same way there. Next: [stage 2](02-log-replication.md).
 
 **What it is:** one process that serves Get, Put, and Delete. Every request goes into a log,
 a single apply loop applies the log to a map, and the request returns once its entry has been
@@ -15,7 +19,7 @@ barely change.
 
 | Piece | File | Job | Owns |
 |-------|------|-----|------|
-| **Log** | [consensus/log.go](../internal/consensus/log.go) | Gives each command a position (index) and hands out committed commands in order | `entries[]`, `commitIndex`, `lastApplied` |
+| **Log** | `consensus/log.go` (now [raft/raft.go](../internal/raft/raft.go)) | Gives each command a position (index) and hands out committed commands in order | `entries[]`, `commitIndex`, `lastApplied` |
 | **Apply loop** | [kvserver/server.go](../internal/kvserver/server.go) `applyLoop` | Reads committed entries one at a time and applies each to the map | `lastApplied`, the waiters |
 | **Map** | [storage/memstore.go](../internal/storage/memstore.go) | Holds the current value of every key | `map[string]string` |
 
@@ -112,16 +116,16 @@ Faster read paths (ReadIndex, leader leases) are an optimization for later.
 **A timeout does not mean "did not happen".**
 If a client's context expires, `submit` stops waiting, but the `Op` is already in the log and
 will still be applied. So a timed-out `Put` might have succeeded. Retrying is only safe once
-milestone 3 adds client IDs and request IDs (duplicate detection).
+stage 5 adds client IDs and request IDs (duplicate detection).
 
 ## What is deliberately missing
 
-| Missing | Consequence today | Which milestone fixes it |
-|---------|-------------------|--------------------------|
-| Persistence | Restarting the process loses everything | 1 (the log is the write-ahead log) |
-| Replication | One crash = total outage | 2 (Raft) |
-| Duplicate detection | A retried Put could be applied twice | 3 |
-| Log compaction | The log grows forever in memory | 4 (snapshots) |
+| Missing | Consequence today | Which stage fixes it |
+|---------|-------------------|----------------------|
+| Replication | One crash = total outage | 2 (log replication) and 3 (elections) |
+| Duplicate detection | A retried Put could be applied twice | 5 |
+| Persistence | Restarting the process loses everything | 5 (the log is the write-ahead log) |
+| Log compaction | The log grows forever in memory | snapshots, after the test harness |
 | Range scans | The map has no order | upgrade storage to an ordered structure |
 
 A note on persistence: the design lists "storage engine with a write-ahead log". In a Raft

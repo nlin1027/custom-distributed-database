@@ -4,16 +4,16 @@
 //
 //	client calls Get / Put / Delete
 //	  1. submit: encode the request as an Op
-//	  2. submit: log.Start(op) appends it to the log and returns its index
+//	  2. submit: raft.Start(op) appends it to the leader's log, returns its index
 //	  3. submit: wait until that index has been applied
 //	applyLoop, reading committed entries from applyCh:
 //	  4. apply the Op to the map (the only code that ever touches the map)
 //	  5. hand the result to the request waiting on that index
 //
 // Request handlers never write the map directly. The log decides the order and
-// the apply loop follows it. That rule is what lets us replace the single-node
-// log with Raft later: every replica runs the same apply loop over the same
-// log, so every replica ends up with the same map.
+// the apply loop follows it. Every node runs its own apply loop over its own
+// copy of the log, and Raft keeps those copies identical, so every node ends
+// up with the same map.
 package kvserver
 
 import (
@@ -24,16 +24,15 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/nlin1027/custom-distributed-database/internal/consensus"
+	"github.com/nlin1027/custom-distributed-database/internal/raft"
 	"github.com/nlin1027/custom-distributed-database/internal/storage"
 )
 
 var (
 	// ErrStopped is returned for requests made after (or during) Stop.
 	ErrStopped = errors.New("kvserver: server stopped")
-	// ErrNotLeader is returned when the log refuses a command. It cannot
-	// happen with a single node; with Raft it tells the client to go to the
-	// leader instead.
+	// ErrNotLeader is returned by a follower. Only the leader accepts
+	// requests; stage 4 adds a hint telling the client where the leader is.
 	ErrNotLeader = errors.New("kvserver: not the leader")
 )
 
@@ -48,8 +47,8 @@ const (
 
 // Op is a client request as it is stored in the log.
 //
-// Milestone 3 adds ClientID and RequestID here, so that a client retrying
-// after a timeout is not applied twice.
+// Stage 5 adds ClientID and RequestID here, so that a client retrying after a
+// timeout is not applied twice.
 type Op struct {
 	Kind  OpKind `json:"kind"`
 	Key   string `json:"key"`
@@ -63,10 +62,20 @@ type result struct {
 	err   error
 }
 
-// Server is a single-node key-value server.
+// Config says where this node sits in the cluster. The zero value is a
+// single-node cluster with no networking.
+type Config struct {
+	ID     int      // this node's position in Peers
+	Peers  []string // Raft address (host:port) of every node, same order on every node
+	Leader int      // stage 2 only: the fixed leader. Stage 3 replaces it with elections.
+}
+
+// Server is one node of the key-value service.
 type Server struct {
-	log   *consensus.Log    // decides the order of every request
-	store *storage.MemStore // touched only by applyLoop
+	raft     *raft.Raft        // this node's copy of the replicated log
+	store    *storage.MemStore // touched only by applyLoop
+	listener *raft.Listener    // accepts Raft RPCs from other nodes (nil if single node)
+	peers    []*raft.TCPPeer   // connections to the other nodes
 
 	mu          sync.Mutex
 	waiting     map[int]chan result // log index -> the request waiting for it
@@ -76,25 +85,49 @@ type Server struct {
 	done chan struct{} // closed when applyLoop has exited
 }
 
-// New creates a server and starts its apply loop.
-func New() *Server {
-	applyCh := make(chan consensus.ApplyMsg)
+// New starts a node: its Raft instance, its apply loop, and (in a cluster) a
+// listener for Raft RPCs on cfg.Peers[cfg.ID].
+func New(cfg Config) (*Server, error) {
+	size := max(len(cfg.Peers), 1)
+	if cfg.ID < 0 || cfg.ID >= size || cfg.Leader < 0 || cfg.Leader >= size {
+		return nil, fmt.Errorf("kvserver: bad config: id %d, leader %d, %d nodes", cfg.ID, cfg.Leader, size)
+	}
+
 	s := &Server{
-		log:     consensus.NewLog(applyCh),
 		store:   storage.NewMemStore(),
 		waiting: make(map[int]chan result),
 		done:    make(chan struct{}),
 	}
+	peers := make([]raft.Peer, size)
+	for i, addr := range cfg.Peers {
+		if i != cfg.ID {
+			p := raft.NewTCPPeer(addr)
+			peers[i] = p
+			s.peers = append(s.peers, p)
+		}
+	}
+
+	applyCh := make(chan raft.ApplyMsg)
+	s.raft = raft.New(cfg.ID, peers, cfg.Leader, applyCh)
 	go s.applyLoop(applyCh)
-	return s
+
+	if len(cfg.Peers) > 1 {
+		ln, err := raft.Listen(cfg.Peers[cfg.ID], s.raft)
+		if err != nil {
+			s.Stop()
+			return nil, err
+		}
+		s.listener = ln
+	}
+	return s, nil
 }
 
 // Get returns the value for key, and whether it exists.
 //
 // Reads go through the log just like writes. It costs one log entry per read,
 // but it guarantees the read sees every write that finished before it started
-// (linearizability). With Raft this stops a stale leader from serving old
-// data. A faster read path (ReadIndex or leases) can come later.
+// (linearizability). It also stops a node that only THINKS it is leader from
+// answering with old data. A faster read path comes in stage 5.
 func (s *Server) Get(ctx context.Context, key string) (value string, found bool, err error) {
 	r, err := s.submit(ctx, Op{Kind: OpGet, Key: key})
 	return r.value, r.found, err
@@ -112,8 +145,14 @@ func (s *Server) Delete(ctx context.Context, key string) error {
 	return err
 }
 
-// Stop shuts the server down and waits for the apply loop to exit. Requests
-// still waiting get ErrStopped. Calling Stop more than once is fine.
+// Status returns this node's Raft state, for debugging.
+func (s *Server) Status() raft.Status {
+	return s.raft.Status()
+}
+
+// Stop shuts the node down, the way a crash would: it stops answering other
+// nodes, stops Raft, and waits for the apply loop to exit. Requests still
+// waiting get ErrStopped. Calling Stop more than once is fine.
 func (s *Server) Stop() {
 	s.mu.Lock()
 	alreadyStopped := s.stopped
@@ -121,7 +160,13 @@ func (s *Server) Stop() {
 	s.mu.Unlock()
 
 	if !alreadyStopped {
-		s.log.Stop() // the log closes applyCh, which ends applyLoop
+		if s.listener != nil {
+			s.listener.Close()
+		}
+		s.raft.Stop() // Raft closes applyCh, which ends applyLoop
+		for _, p := range s.peers {
+			p.Close()
+		}
 	}
 	<-s.done
 }
@@ -141,7 +186,9 @@ func (s *Server) submit(ctx context.Context, op Op) (result, error) {
 		s.mu.Unlock()
 		return result{}, ErrStopped
 	}
-	index, isLeader := s.log.Start(cmd)
+	// The middle return value is the term. Stage 3 uses it: after a leader
+	// change, a different command can end up at this index.
+	index, _, isLeader := s.raft.Start(cmd)
 	if !isLeader {
 		s.mu.Unlock()
 		return result{}, ErrNotLeader
@@ -154,9 +201,9 @@ func (s *Server) submit(ctx context.Context, op Op) (result, error) {
 	case r := <-ch:
 		return r, r.err
 	case <-ctx.Done():
-		// We give up waiting, but the op is already in the log and WILL still
-		// be applied. So a Put that timed out may or may not have happened.
-		// That is why milestone 3 adds request IDs: a retry must be safe.
+		// We give up waiting, but the op is already in the leader's log and may
+		// still be committed and applied later. So a Put that timed out may or
+		// may not have happened. Stage 5 adds request IDs so a retry is safe.
 		s.mu.Lock()
 		delete(s.waiting, index)
 		s.mu.Unlock()
@@ -164,14 +211,16 @@ func (s *Server) submit(ctx context.Context, op Op) (result, error) {
 	}
 }
 
-// applyLoop applies committed log entries to the store, in log order.
-func (s *Server) applyLoop(applyCh <-chan consensus.ApplyMsg) {
+// applyLoop applies committed log entries to the store, in log order. It runs
+// on every node. On followers nobody is waiting on the results; applying is
+// what keeps their maps identical to the leader's.
+func (s *Server) applyLoop(applyCh <-chan raft.ApplyMsg) {
 	defer close(s.done)
 
 	for msg := range applyCh {
 		var op Op
 		if err := json.Unmarshal(msg.Command, &op); err != nil {
-			// Every replica would hit the same bad entry, so skipping it is not
+			// Every node would hit the same bad entry, so skipping it is not
 			// safe. Stop loudly instead.
 			panic(fmt.Sprintf("kvserver: cannot decode log entry %d: %v", msg.Index, err))
 		}
@@ -192,7 +241,7 @@ func (s *Server) applyLoop(applyCh <-chan consensus.ApplyMsg) {
 		s.mu.Unlock()
 	}
 
-	// applyCh was closed: the log has stopped. Fail anyone still waiting.
+	// applyCh was closed: Raft has stopped. Fail anyone still waiting.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for index, ch := range s.waiting {
@@ -204,8 +253,8 @@ func (s *Server) applyLoop(applyCh <-chan consensus.ApplyMsg) {
 // apply runs one Op against the store.
 //
 // It must be deterministic: the same store plus the same Op must give the same
-// result on every replica. So no clocks, no randomness, and no iterating over
-// a map (Go randomizes map order).
+// result on every node. So no clocks, no randomness, and no iterating over a
+// map (Go randomizes map order).
 func (s *Server) apply(op Op) result {
 	switch op.Kind {
 	case OpGet:
