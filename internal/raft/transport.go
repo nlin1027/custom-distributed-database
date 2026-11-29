@@ -13,7 +13,7 @@ import (
 // network with a fake one that drops, delays, or partitions messages.
 type Peer interface {
 	AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, error)
-	// Stage 3 adds RequestVote.
+	RequestVote(args *RequestVoteArgs) (*RequestVoteReply, error)
 }
 
 const (
@@ -40,6 +40,15 @@ func NewTCPPeer(addr string) *TCPPeer {
 func (p *TCPPeer) AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, error) {
 	reply := &AppendEntriesReply{}
 	if err := p.call("Raft.AppendEntries", args, reply); err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+// RequestVote sends one RequestVote RPC.
+func (p *TCPPeer) RequestVote(args *RequestVoteArgs) (*RequestVoteReply, error) {
+	reply := &RequestVoteReply{}
+	if err := p.call("Raft.RequestVote", args, reply); err != nil {
 		return nil, err
 	}
 	return reply, nil
@@ -165,4 +174,8 @@ type rpcHandler struct{ rf *Raft }
 
 func (h *rpcHandler) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) error {
 	return h.rf.AppendEntries(args, reply)
+}
+
+func (h *rpcHandler) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) error {
+	return h.rf.RequestVote(args, reply)
 }

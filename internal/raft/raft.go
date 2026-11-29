@@ -1,18 +1,22 @@
 // Package raft keeps the same log on several nodes (layer 2 of the design).
 //
-// Stage 2: replication with a FIXED leader. Every node starts in term 1, and
-// the node named as leader stays leader for the whole run. There are no
-// elections yet, so if the leader dies the cluster stops accepting writes.
-// Stage 3 adds elections.
+// Stage 3: leader election. There is no fixed leader any more. Every node
+// starts as a follower. A follower that hears nothing from a leader for a
+// randomized election timeout becomes a candidate, moves to a new term, and
+// asks the others for their votes. Votes from a majority make it the leader of
+// that term, and its heartbeats stop everyone else from starting elections.
+// When the leader dies its heartbeats stop, some follower's timer runs out,
+// and the cluster elects a new leader on its own.
 //
-// The service above (kvserver) uses the same two things it used in stage 1:
+// The service above (kvserver) still uses the same two things:
 //
-//	Start(cmd)  the leader appends cmd to its log and returns its index
+//	Start(cmd)  the leader appends cmd to its log; returns its index and term
 //	applyCh     committed entries come out here, in index order, on EVERY node
 //
 // Files:
 //
-//	raft.go      state, Start, the applier
+//	raft.go      state, New, Start, the applier
+//	election.go  election timer, RequestVote, switching roles
 //	leader.go    leader side: send entries to followers, decide what is committed
 //	follower.go  follower side: AppendEntries and the consistency check
 //	transport.go how nodes reach each other (TCP)
@@ -24,36 +28,55 @@ package raft
 import (
 	"errors"
 	"sync"
+	"time"
 )
 
 // ErrStopped is returned by RPC handlers on a node that has been stopped.
 var ErrStopped = errors.New("raft: node stopped")
 
-// Role is what a node is currently doing.
+// Role is what a node is currently doing. The ways it can change (Figure 4 of
+// the paper):
+//
+//	Follower  -> Candidate  its election timer runs out
+//	Candidate -> Candidate  the timer runs out again (split vote): new term, new election
+//	Candidate -> Leader     it gets votes from a majority
+//	Candidate -> Follower   it hears from the leader of its term, or sees a newer term
+//	Leader    -> Follower   it sees a newer term
 type Role int
 
 const (
 	Follower Role = iota
+	Candidate
 	Leader
-	// Candidate arrives in stage 3 with elections.
 )
 
 func (r Role) String() string {
-	if r == Leader {
+	switch r {
+	case Leader:
 		return "leader"
+	case Candidate:
+		return "candidate"
+	default:
+		return "follower"
 	}
-	return "follower"
 }
 
 // LogEntry is one slot in the log.
 type LogEntry struct {
 	Term    int    // the leader's term when the entry was created
-	Command []byte // opaque to Raft; the service decides what it means
+	Command []byte // opaque to Raft; empty for the no-op a new leader appends
 }
 
 // ApplyMsg is one committed log entry, delivered to the service on applyCh.
 type ApplyMsg struct {
-	Index   int
+	Index int
+	// Term is the term the entry was created in. An index and a term together
+	// name exactly one entry, so the service compares this with the term Start
+	// returned to find out whether the entry that committed at Index is the
+	// one it submitted. After a leader change it may not be.
+	Term int
+	// Command is empty for a new leader's no-op entry (see becomeLeader). The
+	// service has nothing to apply for it, but the index still counts.
 	Command []byte
 }
 
@@ -65,17 +88,21 @@ type Raft struct {
 
 	// Persistent state (Figure 2). Real Raft writes these to disk before
 	// answering any RPC. We keep them in memory until stage 5, so a node that
-	// restarts comes back empty and has to be sent the whole log again.
+	// restarts comes back with an empty log, term 0, and no memory of whom it
+	// voted for. docs/03-elections.md explains why that is unsafe.
 	currentTerm int
+	votedFor    int        // who this node voted for in currentTerm; -1 = nobody yet
 	log         []LogEntry // log[0] is a placeholder so real entries start at 1
 
 	// Volatile state on every node.
-	role        Role
-	leaderID    int // who this node believes is leader (stage 4: client hints)
-	commitIndex int // highest index known to be committed
-	lastApplied int // highest index sent on applyCh
+	role             Role
+	leaderID         int       // who this node thinks leads currentTerm; -1 = unknown (stage 4: client hints)
+	commitIndex      int       // highest index known to be committed
+	lastApplied      int       // highest index sent on applyCh
+	electionDeadline time.Time // if no leader is heard from by then, start an election
 
-	// Volatile state on the leader, rebuilt whenever a node becomes leader.
+	// Volatile state on the leader, rebuilt every time a node becomes leader
+	// and dropped when it steps down.
 	nextIndex  []int // per node: index of the next entry to send it
 	matchIndex []int // per node: highest index known to be stored on it
 	triggers   []chan struct{}
@@ -84,68 +111,80 @@ type Raft struct {
 	applyCond *sync.Cond // wakes the applier when commitIndex moves or on Stop
 	stopCh    chan struct{}
 	stopped   bool
-	wg        sync.WaitGroup // replicator goroutines
+	wg        sync.WaitGroup // election timer, replicators, vote requests
 }
 
 // New creates the Raft node with ID me and starts its background goroutines.
 //
-// peers[i] is how to reach node i (peers[me] is ignored). leader is the node
-// that leads for the whole run; stage 2 has no elections, so this comes from
-// configuration. A cluster of one node still works: it is its own majority.
+// peers[i] is how to reach node i (peers[me] is ignored). Every node starts as
+// a follower in term 0 with an empty log. Nobody is leader until the first
+// election timer runs out, somewhere between electionTimeoutMin and
+// electionTimeoutMax after start. A cluster of one node elects itself at once.
 //
 // Committed entries are sent on applyCh, so the caller must keep reading it.
 // applyCh is closed after Stop.
-func New(me int, peers []Peer, leader int, applyCh chan<- ApplyMsg) *Raft {
-	rf := &Raft{
-		me:          me,
-		peers:       peers,
-		currentTerm: 1, // fixed for now; elections (stage 3) move it forward
-		log:         make([]LogEntry, 1),
-		role:        Follower,
-		leaderID:    leader,
-		applyCh:     applyCh,
-		stopCh:      make(chan struct{}),
-	}
-	rf.applyCond = sync.NewCond(&rf.mu)
-	if me == leader {
-		rf.becomeLeader()
-	}
-	go rf.applier()
+func New(me int, peers []Peer, applyCh chan<- ApplyMsg) *Raft {
+	rf := newRaft(me, peers, applyCh)
+	rf.start()
 	return rf
 }
 
+// newRaft builds a node without starting any goroutines. Unit tests use it
+// directly so they can call the RPC handlers by hand with no timers going off.
+func newRaft(me int, peers []Peer, applyCh chan<- ApplyMsg) *Raft {
+	rf := &Raft{
+		me:       me,
+		peers:    peers,
+		votedFor: -1,
+		log:      make([]LogEntry, 1),
+		role:     Follower,
+		leaderID: -1,
+		applyCh:  applyCh,
+		stopCh:   make(chan struct{}),
+	}
+	rf.applyCond = sync.NewCond(&rf.mu)
+	rf.resetElectionTimer()
+	return rf
+}
+
+// start launches the election timer and the applier.
+func (rf *Raft) start() {
+	rf.mu.Lock()
+	if len(rf.peers) == 1 {
+		// A cluster of one is its own majority and nobody else can ever lead,
+		// so there is no point waiting out a timeout first.
+		rf.startElection()
+	}
+	rf.wg.Add(1)
+	rf.mu.Unlock()
+
+	go rf.electionTicker()
+	go rf.applier()
+}
+
 // Start is called on the leader to add a command to the log. It appends the
-// command, wakes the replicators, and returns right away with the index the
-// command got. It does not wait for the command to be committed: the caller
-// watches applyCh for that index.
+// command, wakes the replicators, and returns right away with the index and
+// term the entry got. It does not wait for the command to be committed: the
+// caller watches applyCh for that index.
 //
-// On a follower it returns isLeader = false and does nothing. term is used in
-// stage 3, where a leader change can put a different command at that index.
+// The term matters since stage 3. If this node loses its leadership before the
+// entry commits, a new leader can put a different entry at the same index. The
+// caller spots that by comparing term with ApplyMsg.Term.
+//
+// On a node that is not the leader it returns isLeader = false and does
+// nothing. command must not be empty: an empty command marks a no-op entry.
 func (rf *Raft) Start(command []byte) (index, term int, isLeader bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	if rf.stopped || rf.role != Leader {
 		return 0, rf.currentTerm, false
 	}
-
-	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Command: command})
-	index = rf.lastLogIndex()
-	rf.matchIndex[rf.me] = index // the leader trivially has its own entry
-	rf.nextIndex[rf.me] = index + 1
-
-	rf.advanceCommitIndex() // commits right away only in a 1-node cluster
-	for _, trigger := range rf.triggers {
-		if trigger != nil {
-			select {
-			case trigger <- struct{}{}: // wake that follower's replicator
-			default: // already woken; it will send everything new anyway
-			}
-		}
-	}
-	return index, rf.currentTerm, true
+	return rf.appendEntry(command), rf.currentTerm, true
 }
 
-// GetState returns the current term and whether this node is the leader.
+// GetState returns the current term and whether this node thinks it is the
+// leader. A leader that has been cut off from the others still thinks so: it
+// only finds out it was replaced when it hears about a newer term.
 func (rf *Raft) GetState() (term int, isLeader bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -157,7 +196,8 @@ type Status struct {
 	ID           int    `json:"id"`
 	Role         string `json:"role"`
 	Term         int    `json:"term"`
-	Leader       int    `json:"leader"`
+	VotedFor     int    `json:"votedFor"` // -1 = nobody in this term
+	Leader       int    `json:"leader"`   // -1 = unknown
 	LastLogIndex int    `json:"lastLogIndex"`
 	CommitIndex  int    `json:"commitIndex"`
 	LastApplied  int    `json:"lastApplied"`
@@ -173,6 +213,7 @@ func (rf *Raft) Status() Status {
 		ID:           rf.me,
 		Role:         rf.role.String(),
 		Term:         rf.currentTerm,
+		VotedFor:     rf.votedFor,
 		Leader:       rf.leaderID,
 		LastLogIndex: rf.lastLogIndex(),
 		CommitIndex:  rf.commitIndex,
@@ -182,8 +223,9 @@ func (rf *Raft) Status() Status {
 	}
 }
 
-// Stop shuts the node down: replicators exit, then the applier closes
-// applyCh. Calling Stop more than once is fine.
+// Stop shuts the node down: the election timer, replicators, and vote
+// requests exit, then the applier closes applyCh. Calling Stop more than once
+// is fine.
 func (rf *Raft) Stop() {
 	rf.mu.Lock()
 	if rf.stopped {
@@ -199,8 +241,8 @@ func (rf *Raft) Stop() {
 }
 
 // applier sends committed entries on applyCh, in order, one at a time.
-// It is unchanged from stage 1: it only ever looks at commitIndex, so it does
-// not care whether an entry was committed by one node or by a majority.
+// It only ever looks at commitIndex, so it does not care who committed an
+// entry or how: one node, a majority, this leader or an earlier one.
 func (rf *Raft) applier() {
 	rf.mu.Lock()
 	for {
@@ -214,7 +256,8 @@ func (rf *Raft) applier() {
 		}
 
 		rf.lastApplied++
-		msg := ApplyMsg{Index: rf.lastApplied, Command: rf.log[rf.lastApplied].Command}
+		entry := rf.log[rf.lastApplied]
+		msg := ApplyMsg{Index: rf.lastApplied, Term: entry.Term, Command: entry.Command}
 
 		rf.mu.Unlock() // never hold the lock while sending
 		rf.applyCh <- msg

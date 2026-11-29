@@ -1,15 +1,20 @@
 package raft
 
-import "time"
+import (
+	"log/slog"
+	"time"
+)
 
 // heartbeatInterval is how often the leader contacts each follower even when
-// there is nothing new to send.
+// there is nothing new to send. It must be well below electionTimeoutMin, or
+// followers would start elections against a perfectly healthy leader.
 const heartbeatInterval = 50 * time.Millisecond
 
-// becomeLeader sets up the leader-only state and starts one replicator per
-// follower. Caller holds rf.mu (or is New, before anything else runs).
-// Stage 2 calls it once at startup; stage 3 calls it after winning an election.
+// becomeLeader is called when this node wins an election. It sets up the
+// leader-only state, starts one replicator per follower, and appends a no-op
+// entry. Caller holds rf.mu.
 func (rf *Raft) becomeLeader() {
+	slog.Info("raft: won election", "node", rf.me, "term", rf.currentTerm)
 	rf.role = Leader
 	rf.leaderID = rf.me
 	rf.nextIndex = make([]int, len(rf.peers))
@@ -17,30 +22,65 @@ func (rf *Raft) becomeLeader() {
 	rf.triggers = make([]chan struct{}, len(rf.peers))
 
 	for peer := range rf.peers {
-		// Optimistic guess: assume every follower is fully up to date. If it is
-		// not, the consistency check fails and nextIndex walks backwards.
+		// Optimistic guess: assume every follower has our whole log. If one
+		// does not, the consistency check fails and nextIndex walks back.
 		rf.nextIndex[peer] = rf.lastLogIndex() + 1
 		if peer == rf.me {
-			rf.matchIndex[peer] = rf.lastLogIndex()
-			continue
+			continue // matchIndex[me] is set by appendEntry below
 		}
 		trigger := make(chan struct{}, 1)
 		rf.triggers[peer] = trigger
 		rf.wg.Add(1)
-		go rf.replicator(peer, trigger)
+		go rf.replicator(peer, rf.currentTerm, trigger)
 	}
+
+	// Start the term with a no-op entry (Raft paper, section 8). Two reasons:
+	//
+	//  1. Committing it commits everything before it. A leader only counts
+	//     replicas of entries from its OWN term (see advanceCommitIndex), so
+	//     entries left over from earlier terms would otherwise stay
+	//     uncommitted until the next client write, which may never come.
+	//  2. Sending it is the new leader's first heartbeat, so the other nodes
+	//     hear about the new leader right away, before their timers run out.
+	//
+	// (Stage 5's fast reads need it too: until a leader has committed an entry
+	// from its own term, it cannot be sure how far the commit index really is.)
+	rf.appendEntry(nil)
 }
 
-// replicator keeps one follower's log in sync with the leader's. Each
-// follower gets its own replicator goroutine, so a slow or dead follower never
-// holds up the others.
+// appendEntry adds an entry from the current term to the leader's own log and
+// wakes every replicator to send it. It returns the entry's index. Caller
+// holds rf.mu and is the leader.
+func (rf *Raft) appendEntry(command []byte) int {
+	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Command: command})
+	index := rf.lastLogIndex()
+	rf.matchIndex[rf.me] = index // the leader trivially has its own entry
+	rf.nextIndex[rf.me] = index + 1
+
+	rf.advanceCommitIndex() // commits right away only in a 1-node cluster
+	for _, trigger := range rf.triggers {
+		if trigger != nil {
+			select {
+			case trigger <- struct{}{}: // wake that follower's replicator
+			default: // already woken; it will send everything new anyway
+			}
+		}
+	}
+	return index
+}
+
+// replicator keeps one follower's log in sync with the leader's, for one term.
+// Each follower gets its own replicator goroutine, so a slow or dead follower
+// never holds up the others. Once this node is no longer the leader of that
+// term, the replicator exits. Winning a later election starts new ones.
 //
-// It wakes up when Start adds an entry (trigger), and every heartbeatInterval
-// even if nothing is new. Those empty AppendEntries are heartbeats: they carry
-// the leader's commitIndex to followers, and they let a follower that was down
-// catch up without waiting for the next write. In stage 3 they also tell
-// followers the leader is alive, which stops them from starting an election.
-func (rf *Raft) replicator(peer int, trigger <-chan struct{}) {
+// It wakes up when appendEntry adds an entry (trigger), and every
+// heartbeatInterval even if nothing is new. Those empty AppendEntries are
+// heartbeats. They carry the leader's commitIndex, they let a follower that
+// was down catch up without waiting for the next write, and (since stage 3)
+// they reset the follower's election timer: as long as they keep arriving,
+// nobody starts an election.
+func (rf *Raft) replicator(peer, term int, trigger <-chan struct{}) {
 	defer rf.wg.Done()
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
@@ -52,23 +92,26 @@ func (rf *Raft) replicator(peer int, trigger <-chan struct{}) {
 		case <-trigger:
 		case <-ticker.C:
 		}
-		rf.syncFollower(peer)
+		if !rf.syncFollower(peer, term) {
+			return
+		}
 	}
 }
 
 // syncFollower sends AppendEntries to peer until the peer has every entry the
 // leader has. If an RPC fails (the peer is down or unreachable), it gives up
-// until the next heartbeat.
-func (rf *Raft) syncFollower(peer int) {
+// until the next heartbeat. It returns false once this node is no longer the
+// leader of term.
+func (rf *Raft) syncFollower(peer, term int) (stillLeader bool) {
 	for {
 		rf.mu.Lock()
-		if rf.stopped || rf.role != Leader {
+		if !rf.isLeaderOf(term) {
 			rf.mu.Unlock()
-			return
+			return false
 		}
 		next := rf.nextIndex[peer]
 		args := &AppendEntriesArgs{
-			Term:         rf.currentTerm,
+			Term:         term,
 			LeaderID:     rf.me,
 			PrevLogIndex: next - 1,
 			PrevLogTerm:  rf.termAt(next - 1),
@@ -82,20 +125,21 @@ func (rf *Raft) syncFollower(peer int) {
 		// Never hold the lock during an RPC: it can take up to rpcTimeout.
 		reply, err := rf.peers[peer].AppendEntries(args)
 		if err != nil {
-			return // try again on the next heartbeat
+			return true // try again on the next heartbeat
 		}
 
 		rf.mu.Lock()
-		// Things may have changed while we were waiting for the reply.
-		if rf.stopped || rf.role != Leader || rf.currentTerm != args.Term {
-			rf.mu.Unlock()
-			return
-		}
 		if reply.Term > rf.currentTerm {
-			// Cannot happen while the term is fixed. In stage 3 it means a newer
-			// leader exists, so this node must step down to follower.
+			// The follower has seen a newer term. So there may be a newer
+			// leader, and it certainly isn't us: step down.
+			rf.becomeFollower(reply.Term)
 			rf.mu.Unlock()
-			return
+			return false
+		}
+		// Things may have changed while we were waiting for the reply.
+		if !rf.isLeaderOf(term) {
+			rf.mu.Unlock()
+			return false
 		}
 
 		if reply.Success {
@@ -107,7 +151,7 @@ func (rf *Raft) syncFollower(peer int) {
 			caughtUp := rf.nextIndex[peer] > rf.lastLogIndex()
 			rf.mu.Unlock()
 			if caughtUp {
-				return
+				return true
 			}
 			continue // entries were added while the RPC was in flight
 		}
@@ -123,15 +167,25 @@ func (rf *Raft) syncFollower(peer int) {
 	}
 }
 
+// isLeaderOf reports whether this node is still running and still the leader
+// of term. Caller holds rf.mu.
+func (rf *Raft) isLeaderOf(term int) bool {
+	return !rf.stopped && rf.role == Leader && rf.currentTerm == term
+}
+
 // advanceCommitIndex moves commitIndex to the highest entry that a majority
 // of nodes (the leader included) has stored, and wakes the applier.
-// Caller holds rf.mu.
+// Caller holds rf.mu and is the leader.
 func (rf *Raft) advanceCommitIndex() {
 	for n := rf.lastLogIndex(); n > rf.commitIndex; n-- {
-		// A leader only counts replicas for entries from its OWN term; older
+		// A leader only counts replicas of entries from its OWN term. Older
 		// entries get committed along with them (Raft paper, section 5.4.2).
-		// With a fixed term every entry is from term 1, so this never skips
-		// anything yet. It starts to matter when leaders change (stage 3).
+		// Figure 8 of the paper shows why: an entry from an older term can be
+		// on a majority and still be overwritten later by another leader, so
+		// "on a majority" alone does not make it safe. Since terms only grow
+		// along the log, once we reach an older term everything below it is
+		// older too, so we can stop. becomeLeader's no-op is what gets those
+		// older entries committed promptly.
 		if rf.termAt(n) != rf.currentTerm {
 			return
 		}

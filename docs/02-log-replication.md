@@ -1,5 +1,10 @@
 # Stage 2: log replication with a fixed leader
 
+> This describes stage 2 as it was built. Stage 3 removed the fixed leader (`-leader`,
+> `Config.Leader`): nodes now elect one, terms move forward, and a new leader starts its term
+> with a no-op entry. The write path, the consistency check, `nextIndex`/`matchIndex`, and the
+> commit rule below all work the same way. Next: [stage 3](03-elections.md).
+
 **What it is:** three nodes, each with its own log, apply loop, and map. One node (node 0)
 is the leader for the whole run. It sends every new log entry to the two followers over
 TCP, and an entry counts as committed once a **majority** (2 of 3) has stored it. Every node

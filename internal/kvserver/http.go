@@ -17,7 +17,7 @@ const maxValueBytes = 1 << 20 // 1 MiB
 //	DELETE /kv/{key}   204
 //	GET    /status     this node's Raft state as JSON (for debugging)
 //
-// Only the leader serves /kv; a follower answers 503 "not the leader".
+// Only the leader serves /kv; any other node answers 503 "not the leader".
 // Stage 4 adds a leader hint to that answer and a client that follows it.
 func NewHandler(s *Server) http.Handler {
 	mux := http.NewServeMux()
@@ -68,7 +68,7 @@ func NewHandler(s *Server) http.Handler {
 
 func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
-	if errors.Is(err, ErrStopped) || errors.Is(err, ErrNotLeader) {
+	if errors.Is(err, ErrStopped) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrLeaderChanged) {
 		status = http.StatusServiceUnavailable
 	}
 	http.Error(w, err.Error(), status)

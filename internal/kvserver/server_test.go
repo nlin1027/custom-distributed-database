@@ -2,6 +2,7 @@ package kvserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nlin1027/custom-distributed-database/internal/raft"
+	"github.com/nlin1027/custom-distributed-database/internal/storage"
 )
 
 // newTestServer starts a single-node server (it is its own majority).
@@ -71,20 +75,68 @@ func TestPutGetDelete(t *testing.T) {
 }
 
 // Every request, reads included, takes one log entry, in the order the
-// requests were made.
+// requests were made. Index 1 is the no-op the node appended when it elected
+// itself leader.
 func TestEveryRequestIsALogEntry(t *testing.T) {
 	s := newTestServer(t)
 	ctx := testContext(t)
 
-	s.Put(ctx, "a", "1")  // index 1
-	s.Get(ctx, "a")       // index 2
-	s.Delete(ctx, "a")    // index 3
-	s.Get(ctx, "missing") // index 4
+	s.Put(ctx, "a", "1")  // index 2
+	s.Get(ctx, "a")       // index 3
+	s.Delete(ctx, "a")    // index 4
+	s.Get(ctx, "missing") // index 5
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lastApplied != 4 {
-		t.Fatalf("lastApplied = %d; want 4", s.lastApplied)
+	if s.lastApplied != 5 {
+		t.Fatalf("lastApplied = %d; want 5 (a no-op, then 4 requests)", s.lastApplied)
+	}
+}
+
+// A leader that loses its leadership before its entry commits can have that
+// entry overwritten: a newer leader commits a DIFFERENT entry at the same
+// index. The request waiting on that index must not be handed that other
+// entry's result. It must learn that its own request did not happen.
+//
+// Getting real Raft to do this on cue needs a network that can cut a leader
+// off (raft's TestDeposedLeaderEntriesAreOverwritten does exactly that), so
+// this test feeds the apply loop by hand instead.
+func TestOverwrittenEntryFailsWithLeaderChanged(t *testing.T) {
+	s := &Server{store: storage.NewMemStore(), waiting: make(map[int][]*waiter), done: make(chan struct{})}
+	applyCh := make(chan raft.ApplyMsg)
+	go s.applyLoop(applyCh)
+	defer func() { close(applyCh); <-s.done }()
+
+	put := func(key, value string) []byte {
+		cmd, _ := json.Marshal(Op{Kind: OpPut, Key: key, Value: value})
+		return cmd
+	}
+
+	// overwritten: Start put it at index 1 while this node led term 2. Then
+	// the node lost its leadership, and the leader of term 3 committed its own
+	// entry at index 1 instead.
+	overwritten := &waiter{term: 2, ch: make(chan result, 1)}
+	// kept: the normal case, for comparison. Its entry (index 2, term 3) is
+	// the one that commits there.
+	kept := &waiter{term: 3, ch: make(chan result, 1)}
+	s.mu.Lock()
+	s.waiting[1] = []*waiter{overwritten}
+	s.waiting[2] = []*waiter{kept}
+	s.mu.Unlock()
+
+	applyCh <- raft.ApplyMsg{Index: 1, Term: 3, Command: put("k", "theirs")}
+	applyCh <- raft.ApplyMsg{Index: 2, Term: 3, Command: put("k", "mine")}
+
+	if r := <-overwritten.ch; !errors.Is(r.err, ErrLeaderChanged) {
+		t.Fatalf("request whose entry was overwritten got err = %v; want ErrLeaderChanged", r.err)
+	}
+	if r := <-kept.ch; r.err != nil {
+		t.Fatalf("request whose entry committed got err = %v; want success", r.err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if got, _ := s.store.Get("k"); got != "mine" {
+		t.Fatalf("k = %q; want \"mine\" (both committed entries are applied, in order)", got)
 	}
 }
 

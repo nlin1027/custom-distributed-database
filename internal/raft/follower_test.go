@@ -4,22 +4,27 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 // These tests call AppendEntries directly on one follower, with hand-made
 // logs, to show what the consistency check does in each situation.
 
-// newFollower returns node 1 of a 3-node cluster led by node 0, with entries
-// of the given terms already in its log. It never sends RPCs, so it needs no
-// peers.
+// newFollower returns node 1 of a 3-node cluster, with entries of the given
+// terms already in its log, and its term set to the last of them (a node's
+// term is never behind its own log). It runs no goroutines, so no election
+// timer goes off and it never sends RPCs; tests call its handlers by hand.
 func newFollower(t *testing.T, terms ...int) *Raft {
 	t.Helper()
-	rf := New(1, make([]Peer, 3), 0, make(chan ApplyMsg, 100))
+	rf := newRaft(1, make([]Peer, 3), make(chan ApplyMsg, 100))
 	t.Cleanup(rf.Stop)
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	for _, term := range terms {
 		rf.log = append(rf.log, LogEntry{Term: term, Command: []byte(fmt.Sprint(term))})
+	}
+	if len(terms) > 0 {
+		rf.currentTerm = terms[len(terms)-1]
 	}
 	return rf
 }
@@ -131,7 +136,7 @@ func TestFollowerCommitIndex(t *testing.T) {
 }
 
 // A message from a leader of an older term is refused, and the reply tells
-// that leader the newer term. (Matters from stage 3 on.)
+// that leader the newer term, which makes it step down.
 func TestRejectsOlderTerm(t *testing.T) {
 	rf := newFollower(t)
 	rf.mu.Lock()
@@ -143,5 +148,54 @@ func TestRejectsOlderTerm(t *testing.T) {
 
 	if reply.Success || reply.Term != 5 {
 		t.Fatalf("reply = %+v; want Success=false, Term=5", reply)
+	}
+}
+
+func electionDeadline(rf *Raft) time.Time {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.electionDeadline
+}
+
+// A heartbeat from the leader of the current term resets the election timer:
+// as long as heartbeats keep coming, the follower never starts an election. A
+// message from an old, replaced leader does not count.
+func TestHeartbeatResetsElectionTimer(t *testing.T) {
+	rf := newFollower(t)
+	rf.mu.Lock()
+	rf.currentTerm = 2
+	rf.electionDeadline = time.Now().Add(-time.Second) // already ran out
+	rf.mu.Unlock()
+
+	appendEntries(t, rf, AppendEntriesArgs{Term: 1, LeaderID: 0}) // an old leader
+	if electionDeadline(rf).After(time.Now()) {
+		t.Fatal("a leader from an older term reset the election timer")
+	}
+
+	appendEntries(t, rf, AppendEntriesArgs{Term: 2, LeaderID: 0}) // the current leader
+	if !electionDeadline(rf).After(time.Now()) {
+		t.Fatal("a heartbeat from the current leader did not reset the election timer")
+	}
+	if got := rf.Status().Leader; got != 0 {
+		t.Fatalf("leader = %d; want 0 (learned from the heartbeat)", got)
+	}
+}
+
+// A candidate that hears from a leader of its own term has lost that
+// election: someone else got a majority first. It goes back to following.
+func TestCandidateStepsDownForLeaderOfSameTerm(t *testing.T) {
+	rf := newFollower(t)
+	rf.mu.Lock()
+	rf.role = Candidate
+	rf.currentTerm = 4
+	rf.votedFor = 1 // itself
+	rf.mu.Unlock()
+
+	if !appendEntries(t, rf, AppendEntriesArgs{Term: 4, LeaderID: 2}) {
+		t.Fatal("candidate refused the leader of its own term")
+	}
+	st := rf.Status()
+	if st.Role != "follower" || st.Term != 4 || st.Leader != 2 {
+		t.Fatalf("role %s, term %d, leader %d; want follower, 4, 2", st.Role, st.Term, st.Leader)
 	}
 }

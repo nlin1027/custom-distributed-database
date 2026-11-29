@@ -1,113 +1,12 @@
 package raft
 
 import (
-	"errors"
-	"fmt"
-	"slices"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// These tests run whole clusters in one process, connected by a fake network
-// (localPeer) that can cut a node off. The fault-injection harness of a later
-// stage grows out of this.
-
-var errDisconnected = errors.New("test network: node disconnected")
-
-// localPeer delivers an RPC to node `to` by calling its handler directly.
-type localPeer struct {
-	c  *testCluster
-	to int
-}
-
-func (p *localPeer) AppendEntries(args *AppendEntriesArgs) (*AppendEntriesReply, error) {
-	if !p.c.up[p.to].Load() {
-		return nil, errDisconnected
-	}
-	reply := &AppendEntriesReply{}
-	err := p.c.nodes[p.to].AppendEntries(args, reply)
-	return reply, err
-}
-
-type testCluster struct {
-	t     *testing.T
-	nodes []*Raft
-	up    []*atomic.Bool // up[i]: can the leader reach node i?
-
-	mu      sync.Mutex
-	applied [][]string // applied[i]: commands node i has applied, in order
-}
-
-// newTestCluster starts n nodes with node 0 as the fixed leader.
-func newTestCluster(t *testing.T, n int) *testCluster {
-	c := &testCluster{t: t, nodes: make([]*Raft, n), up: make([]*atomic.Bool, n), applied: make([][]string, n)}
-	for i := range c.up {
-		c.up[i] = &atomic.Bool{}
-		c.up[i].Store(true)
-	}
-	// Create followers first, so they exist before the leader starts sending.
-	for i := n - 1; i >= 0; i-- {
-		peers := make([]Peer, n)
-		for j := range peers {
-			if j != i {
-				peers[j] = &localPeer{c: c, to: j}
-			}
-		}
-		applyCh := make(chan ApplyMsg)
-		c.nodes[i] = New(i, peers, 0, applyCh)
-		go c.collect(i, applyCh)
-	}
-	t.Cleanup(func() {
-		for _, rf := range c.nodes {
-			rf.Stop()
-		}
-	})
-	return c
-}
-
-func (c *testCluster) collect(i int, applyCh <-chan ApplyMsg) {
-	for msg := range applyCh {
-		c.mu.Lock()
-		c.applied[i] = append(c.applied[i], string(msg.Command))
-		c.mu.Unlock()
-	}
-}
-
-func (c *testCluster) start(command string) {
-	c.t.Helper()
-	if _, _, ok := c.nodes[0].Start([]byte(command)); !ok {
-		c.t.Fatal("node 0 refused Start; it should be the leader")
-	}
-}
-
-func (c *testCluster) appliedBy(i int) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.applied[i])
-}
-
-// waitApplied waits until node i has applied exactly want, in that order.
-func (c *testCluster) waitApplied(i int, want []string) {
-	c.t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if slices.Equal(c.appliedBy(i), want) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	c.t.Fatalf("node %d applied %v; want %v", i, c.appliedBy(i), want)
-}
-
-func commands(from, to int) []string {
-	var cmds []string
-	for i := from; i <= to; i++ {
-		cmds = append(cmds, fmt.Sprintf("cmd-%d", i))
-	}
-	return cmds
-}
+// Replication tests from stage 2, now with an elected leader instead of a
+// fixed one. The harness is in testcluster_test.go.
 
 func TestEveryNodeAppliesTheSameCommands(t *testing.T) {
 	c := newTestCluster(t, 3)
@@ -119,44 +18,71 @@ func TestEveryNodeAppliesTheSameCommands(t *testing.T) {
 	}
 }
 
-// A follower that is unreachable for a while keeps the entries it already had.
-// The failed RPCs leave the leader's nextIndex for it unchanged, so when it
-// comes back the very first AppendEntries matches and carries every entry it
-// missed. (A follower that LOST entries needs the walk-back instead; see
-// kvserver's TestRestartedFollowerCatchesUp.)
+// A follower that is cut off for a while keeps the entries it already had and
+// catches up when it comes back.
+//
+// Since stage 3 there is a twist. While cut off, the follower hears no
+// heartbeats, so it times out and starts election after election, each in a
+// higher term, which nobody hears. When it comes back, its higher term reaches
+// the leader in a reply, and the leader steps down. The returning node cannot
+// win the next election (its log is missing entries), so one of the other two
+// wins and brings it up to date. Nothing is lost, but the cluster is briefly
+// leaderless for no good reason. Pre-Vote (docs/03-elections.md) prevents it.
 func TestDisconnectedFollowerCatchesUp(t *testing.T) {
 	c := newTestCluster(t, 3)
 	for _, cmd := range commands(1, 5) {
 		c.start(cmd)
 	}
-	c.waitApplied(2, commands(1, 5))
+	leader := c.checkOneLeader()
+	oldTerm := c.term(leader)
+	f := (leader + 1) % 3
+	c.waitApplied(f, commands(1, 5))
 
-	c.up[2].Store(false)
+	c.disconnect(f)
 	for _, cmd := range commands(6, 15) {
 		c.start(cmd)
 	}
-	c.waitApplied(0, commands(1, 15)) // nodes 0 and 1 are a majority
-	if got := c.appliedBy(2); len(got) != 5 {
+	c.waitApplied(leader, commands(1, 15)) // the leader and the other follower are a majority
+	if got := c.commandsApplied(f); len(got) != 5 {
 		t.Fatalf("disconnected node applied %d commands; want 5", len(got))
 	}
+	c.waitFor("the cut-off follower to start an election", func() bool { return c.term(f) > oldTerm })
 
-	c.up[2].Store(true)
-	c.waitApplied(2, commands(1, 15))
+	c.reconnect(f)
+	for i := range c.nodes {
+		c.waitApplied(i, commands(1, 15))
+	}
+	if newLeader := c.checkOneLeader(); newLeader == f || c.term(newLeader) <= oldTerm {
+		t.Fatalf("leader is node %d in term %d; want a node other than %d, in a term after %d",
+			newLeader, c.term(newLeader), f, oldTerm)
+	}
 }
 
 // With 2 of 3 nodes unreachable, the leader alone is not a majority, so
-// nothing new can commit. As soon as one follower is back, it does.
+// nothing new can commit.
+//
+// Once one follower is back, the entry does commit, by a roundabout path. The
+// follower has been running elections while cut off, so its term is higher,
+// and the leader steps down when it hears that term. The follower can't win
+// (it lacks the new entry), but the old leader can: it wins a fresh term,
+// appends that term's no-op, and committing the no-op commits the entry before
+// it. Without the no-op the entry would wait for the next client write.
 func TestNoCommitWithoutMajority(t *testing.T) {
 	c := newTestCluster(t, 3)
-	c.up[1].Store(false)
-	c.up[2].Store(false)
+	leader := c.checkOneLeader()
+	c.disconnect((leader + 1) % 3)
+	c.disconnect((leader + 2) % 3)
 
-	c.start("lonely")
+	before := c.nodes[leader].Status().CommitIndex
+	if _, _, ok := c.nodes[leader].Start([]byte("lonely")); !ok {
+		t.Fatal("leader refused Start")
+	}
 	time.Sleep(200 * time.Millisecond) // several heartbeats' worth
-	if got := c.nodes[0].Status().CommitIndex; got != 0 {
-		t.Fatalf("leader committed index %d without a majority", got)
+	if got := c.nodes[leader].Status().CommitIndex; got != before {
+		t.Fatalf("leader moved commitIndex from %d to %d without a majority", before, got)
 	}
 
-	c.up[1].Store(true)
-	c.waitApplied(0, []string{"lonely"})
+	c.reconnect((leader + 1) % 3)
+	c.waitApplied(leader, []string{"lonely"})
+	c.waitApplied((leader+1)%3, []string{"lonely"})
 }

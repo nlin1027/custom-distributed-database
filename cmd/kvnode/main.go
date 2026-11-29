@@ -9,11 +9,15 @@
 //
 //	go run ./cmd/kvnode -v
 //
-// A 3-node cluster (stage 2: node 0 is the fixed leader), one command per terminal:
+// A 3-node cluster, one command per terminal. The nodes elect a leader among
+// themselves within about half a second. Stop the leader with Ctrl+C and the
+// other two elect a new one.
 //
 //	go run ./cmd/kvnode -id 0 -addr 127.0.0.1:8000 -peers 127.0.0.1:9000,127.0.0.1:9001,127.0.0.1:9002 -v
 //	go run ./cmd/kvnode -id 1 -addr 127.0.0.1:8001 -peers 127.0.0.1:9000,127.0.0.1:9001,127.0.0.1:9002 -v
 //	go run ./cmd/kvnode -id 2 -addr 127.0.0.1:8002 -peers 127.0.0.1:9000,127.0.0.1:9001,127.0.0.1:9002 -v
+//
+// GET /status on any node shows its role, term, and who it thinks the leader is.
 package main
 
 import (
@@ -34,15 +38,14 @@ func main() {
 	addr := flag.String("addr", "localhost:8080", "HTTP address for clients")
 	id := flag.Int("id", 0, "this node's position in -peers")
 	peers := flag.String("peers", "", "comma-separated Raft addresses of ALL nodes, same order on every node (empty = single node)")
-	leader := flag.Int("leader", 0, "the fixed leader's id (stage 2 only; stage 3 adds elections)")
-	verbose := flag.Bool("v", false, "log every log entry as it is applied")
+	verbose := flag.Bool("v", false, "log every log entry as it is applied (elections are always logged)")
 	flag.Parse()
 
 	if *verbose {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
 	}
 
-	cfg := kvserver.Config{ID: *id, Leader: *leader}
+	cfg := kvserver.Config{ID: *id}
 	if *peers != "" {
 		cfg.Peers = strings.Split(*peers, ",")
 	}

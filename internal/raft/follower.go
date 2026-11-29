@@ -15,7 +15,7 @@ type AppendEntriesArgs struct {
 
 // AppendEntriesReply is the follower's answer.
 type AppendEntriesReply struct {
-	Term    int  // the follower's term, so an outdated leader can notice (stage 3)
+	Term    int  // the follower's term; a leader that sees a newer one steps down
 	Success bool // true if the follower's log matched at PrevLogIndex
 }
 
@@ -28,14 +28,28 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if rf.stopped {
 		return ErrStopped
 	}
-	reply.Term = rf.currentTerm
 
-	// Rule 1: refuse a leader from an older term. (Cannot happen yet, since
-	// every node stays in term 1.)
+	// Rule 1: refuse a leader from an older term. It was replaced while it
+	// wasn't looking. Our reply carries the newer term, and that is how it
+	// finds out and steps down.
 	if args.Term < rf.currentTerm {
+		reply.Term = rf.currentTerm
 		return nil
 	}
+
+	// The sender is the leader of args.Term. If that term is newer than ours,
+	// move to it. If we are a candidate in that same term, someone else won
+	// it: stop campaigning and follow them.
+	if rf.role == Leader && args.Term == rf.currentTerm {
+		// Each node votes once per term and a leader needs a majority, so a
+		// term can never have two leaders (Election Safety). If it did, two
+		// leaders could commit different entries at the same index.
+		panic(fmt.Sprintf("raft: node %d and node %d are both leader of term %d", rf.me, args.LeaderID, args.Term))
+	}
+	rf.becomeFollower(args.Term) // does nothing if we already follow this term
 	rf.leaderID = args.LeaderID
+	rf.resetElectionTimer() // the leader is alive: no election needed
+	reply.Term = rf.currentTerm
 
 	// Rule 2, the consistency check: the leader says "the entry right before
 	// these new ones is at PrevLogIndex, with term PrevLogTerm". If we do not
