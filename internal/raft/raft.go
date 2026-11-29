@@ -89,7 +89,8 @@ type Raft struct {
 	// Persistent state (Figure 2). Real Raft writes these to disk before
 	// answering any RPC. We keep them in memory until stage 5, so a node that
 	// restarts comes back with an empty log, term 0, and no memory of whom it
-	// voted for. docs/03-elections.md explains why that is unsafe.
+	// voted for. That is unsafe: it can vote a second time in a term it already
+	// voted in, which can give that term two leaders.
 	currentTerm int
 	votedFor    int        // who this node voted for in currentTerm; -1 = nobody yet
 	log         []LogEntry // log[0] is a placeholder so real entries start at 1

@@ -29,7 +29,7 @@ brings it back the way a restart works before stage 5: an empty log, an empty ma
 
 ## Things to try
 
-Each one shows something from [docs/03-elections.md](../docs/03-elections.md).
+Each one shows a stage 3 idea in action.
 
 1. **Heartbeats hold off elections.** Watch the followers' timer bars. They never run out: every
    heartbeat resets them, each time to a new random length.

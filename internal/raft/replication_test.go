@@ -27,7 +27,8 @@ func TestEveryNodeAppliesTheSameCommands(t *testing.T) {
 // the leader in a reply, and the leader steps down. The returning node cannot
 // win the next election (its log is missing entries), so one of the other two
 // wins and brings it up to date. Nothing is lost, but the cluster is briefly
-// leaderless for no good reason. Pre-Vote (docs/03-elections.md) prevents it.
+// leaderless for no good reason. Pre-Vote prevents it: before raising its term,
+// a node first asks whether it could win, and a node that is behind hears no.
 func TestDisconnectedFollowerCatchesUp(t *testing.T) {
 	c := newTestCluster(t, 3)
 	for _, cmd := range commands(1, 5) {

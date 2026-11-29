@@ -51,8 +51,9 @@ func (rf *Raft) resetElectionTimer() {
 // electionTicker starts an election whenever the deadline passes without the
 // timer being reset. Only three things reset it: an AppendEntries from the
 // leader of the current term, granting a vote, and starting an election.
-// Seeing a newer term on its own does NOT reset it (docs/03-elections.md has
-// the reason).
+// Seeing a newer term on its own does NOT reset it. If it did, a candidate
+// whose log is too far behind to ever win could keep pushing back the timers
+// of the nodes that could win, just by asking them for votes again and again.
 func (rf *Raft) electionTicker() {
 	defer rf.wg.Done()
 	for {
