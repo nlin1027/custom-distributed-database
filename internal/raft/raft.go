@@ -203,24 +203,42 @@ type Status struct {
 	LastApplied  int    `json:"lastApplied"`
 	NextIndex    []int  `json:"nextIndex,omitempty"`  // leader only
 	MatchIndex   []int  `json:"matchIndex,omitempty"` // leader only
+	// ElectionTimerMs is how long until this node starts an election if it
+	// hears nothing from a leader before then. Heartbeats keep pushing it back.
+	// Always 0 on a leader, which has no election timer running.
+	ElectionTimerMs int `json:"electionTimerMs"`
 }
 
 // Status returns a copy of this node's current state.
 func (rf *Raft) Status() Status {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	return Status{
-		ID:           rf.me,
-		Role:         rf.role.String(),
-		Term:         rf.currentTerm,
-		VotedFor:     rf.votedFor,
-		Leader:       rf.leaderID,
-		LastLogIndex: rf.lastLogIndex(),
-		CommitIndex:  rf.commitIndex,
-		LastApplied:  rf.lastApplied,
-		NextIndex:    append([]int(nil), rf.nextIndex...),
-		MatchIndex:   append([]int(nil), rf.matchIndex...),
+	timer := 0
+	if rf.role != Leader {
+		timer = max(0, int(time.Until(rf.electionDeadline).Milliseconds()))
 	}
+	return Status{
+		ID:              rf.me,
+		Role:            rf.role.String(),
+		Term:            rf.currentTerm,
+		VotedFor:        rf.votedFor,
+		Leader:          rf.leaderID,
+		LastLogIndex:    rf.lastLogIndex(),
+		CommitIndex:     rf.commitIndex,
+		LastApplied:     rf.lastApplied,
+		NextIndex:       append([]int(nil), rf.nextIndex...),
+		MatchIndex:      append([]int(nil), rf.matchIndex...),
+		ElectionTimerMs: timer,
+	}
+}
+
+// Log returns a copy of this node's log, for debugging and the dashboard in
+// app/. Element i is the entry at index i+1. It includes entries that are not
+// committed yet: compare with Status().CommitIndex.
+func (rf *Raft) Log() []LogEntry {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return append([]LogEntry(nil), rf.log[1:]...)
 }
 
 // Stop shuts the node down: the election timer, replicators, and vote

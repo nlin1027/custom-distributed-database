@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dashboard",
+      "runtimeExecutable": "go",
+      "runtimeArgs": ["run", "./app"],
+      "port": 7070,
+      "url": "http://127.0.0.1:7070"
+    }
+  ]
+}

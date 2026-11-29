@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raft KV cluster</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1>Raft KV cluster</h1>
+      <p id="summary" class="summary">Connecting…</p>
+    </div>
+    <div class="actions">
+      <button id="stop-leader" class="danger">Stop the leader</button>
+      <button id="start-all">Start every stopped node</button>
+    </div>
+  </header>
+
+  <div id="offline" class="offline" hidden>
+    Lost contact with the app server. Is <code>go run ./app</code> still running?
+  </div>
+
+  <main>
+    <section id="nodes" class="nodes" aria-label="Nodes"></section>
+
+    <div class="columns">
+      <section class="panel">
+        <h2>Logs</h2>
+        <p class="hint">
+          One row per node, one column per log index. The number is the entry's term, and each
+          term gets its own color. Solid entries are committed on that node. Faded, dashed ones
+          are in its log but not committed yet.
+        </p>
+        <div id="logs" class="logs"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Send a request</h2>
+        <form id="client" class="client" autocomplete="off">
+          <label>To
+            <select id="target"><option value="auto">the leader</option></select>
+          </label>
+          <label>Op
+            <select id="op">
+              <option>PUT</option>
+              <option>GET</option>
+              <option>DELETE</option>
+            </select>
+          </label>
+          <label>Key <input id="key" value="color" required></label>
+          <label id="value-label">Value <input id="value" value="blue"></label>
+          <button type="submit" class="primary">Send</button>
+        </form>
+        <div class="quick">
+          <button id="write-five">Write 5 keys at once</button>
+          <button id="clear-history" class="quiet">Clear</button>
+        </div>
+        <ol id="history" class="history"></ol>
+      </section>
+    </div>
+
+    <div class="columns">
+      <section class="panel">
+        <h2>Maps</h2>
+        <p class="hint">What each node's apply loop has built from its committed entries.</p>
+        <div id="maps" class="maps"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Events</h2>
+        <p class="hint">Elections, wins, and step-downs as Raft logs them. Newest first.</p>
+        <ol id="events" class="events"></ol>
+      </section>
+    </div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
